@@ -1,0 +1,62 @@
+name: Build Signed Release APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Accept Android SDK licenses
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Build unsigned Release APK
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Align and sign with ephemeral key
+        run: |
+          UNSIGNED_APK=$(find app/build/outputs/apk/release -name "*-unsigned.apk" | head -n 1)
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          KEY_PASS=$(openssl rand -hex 16)
+
+          keytool -genkeypair -v \
+            -keystore /tmp/ephemeral.jks \
+            -storetype PKCS12 \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -alias release \
+            -storepass "$KEY_PASS" -keypass "$KEY_PASS" \
+            -dname "CN=CloudBuild, O=SelfAudit, C=CN"
+
+          "$BUILD_TOOLS/zipalign" -p -f 4 "$UNSIGNED_APK" /tmp/aligned.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks /tmp/ephemeral.jks \
+            --ks-pass "pass:$KEY_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --out hyperos-fcm-fix-signed.apk \
+            /tmp/aligned.apk
+
+          # 签名完成后立即销毁一次性私钥，防止公开 Fork 仓库泄露签名身份
+          rm -f /tmp/ephemeral.jks /tmp/aligned.apk
+          "$BUILD_TOOLS/apksigner" verify -v hyperos-fcm-fix-signed.apk
+
+      - name: Upload signed APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyperos-fcm-fix-release
+          path: hyperos-fcm-fix-signed.apk
+          retention-days: 7
